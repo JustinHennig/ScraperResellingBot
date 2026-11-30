@@ -521,6 +521,15 @@ def _save_feedback(reply_config: dict, chat_id: str, text: str, reply: Optional[
 # Notification lines worth keeping in FlipTrack's notes (defect, battery, seller …).
 _NOTE_LINE_RE = re.compile(r"^(?:⭐|🔧|🔋|💶|🔄|📍|👤|⚠️)")
 _PRICE_LINE_RE = re.compile(r"^(\d+) EUR\b", re.MULTILINE)
+# Plain-text prefix replacing a notification line's emoji in FlipTrack's notes
+_NOTE_PREFIXES = {"⚠️": "KI-Hinweis: ", "👤": "Verkäufer: "}
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿️‍]")
+
+
+# "👤 TOP Zufriedenheit" → "Verkäufer: TOP Zufriedenheit", "🔋 Akku nur 79 %" → "Akku nur 79 %".
+def _note_text(line: str) -> str:
+    prefix = next((p for e, p in _NOTE_PREFIXES.items() if line.startswith(e)), "")
+    return prefix + re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", line)).strip()
 
 
 # Downloads the largest version of the photo a reply refers to, or None.
@@ -561,7 +570,7 @@ def _save_to_fliptrack(token: str, reply_config: dict, text: str, reply: dict) -
         condition = condition or fliptrack.DEFAULT_CONDITION
 
         message_lines = listing.get("message", "").splitlines()
-        notes = "\n".join([listing.get("title", "")] + [l for l in message_lines if _NOTE_LINE_RE.match(l)])
+        notes = "\n".join([_note_text(listing.get("title", ""))] + [_note_text(l) for l in message_lines if _NOTE_LINE_RE.match(l)])
         listing["notes"] = notes.strip()
         # Read fresh each time, so edits to credentials.json work without a restart
         try:
