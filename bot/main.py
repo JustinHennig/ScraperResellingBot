@@ -124,6 +124,9 @@ def load_config() -> dict:
             config.setdefault("telegram", {}).update(
                 {k: v for k, v in creds["telegram"].items() if v}
             )
+        # FlipTrack (Supabase) login for the "fliptrack" Telegram reply
+        if creds.get("fliptrack"):
+            config["fliptrack"] = creds["fliptrack"]
 
     _apply_overrides(config)
     return config

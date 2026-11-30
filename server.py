@@ -22,6 +22,7 @@ from bot.main import (
     save_config_overrides,
     setup_logging,
 )
+from bot import fliptrack
 from bot.feedback import add_feedback, all_feedback, set_done
 from bot.notifier import send_telegram_message
 from bot.ratings import all_records, set_rating
@@ -449,6 +450,9 @@ _COMMANDS_HELP = (
     "• deaktivieren <name> — Suche ausschalten\n"
     "• preis <name> <min> <max> — Preisspanne setzen\n"
     "• hilfe — diese Übersicht\n\n"
+    "Als Antwort auf eine Anzeigen-Meldung:\n"
+    "• fliptrack [preis] [zustand 1–6] — in FlipTrack eintragen "
+    "(ohne Angaben: Anzeigenpreis, Zustand 2)\n\n"
     "Jeder andere Text wird als Verbesserungsvorschlag gespeichert. "
     "Antworte direkt auf eine Meldung, damit die Anzeige mitgespeichert wird."
 )
@@ -461,7 +465,7 @@ _CALLBACK_ID_RE = re.compile(r"rate:(\d+):")
 # Returns the listing a reply refers to: id from the rating buttons (until they're
 # tapped) or the link in the notification, details from ratings.json and the
 # description from the live listing page. None if the reply isn't to a notification.
-def _replied_listing(reply: dict) -> Optional[dict]:
+def _replied_listing(reply: dict, with_description: bool = True) -> Optional[dict]:
     body = reply.get("text") or reply.get("caption") or ""
     listing_id = None
     for row in (reply.get("reply_markup") or {}).get("inline_keyboard", []):
@@ -478,7 +482,7 @@ def _replied_listing(reply: dict) -> Optional[dict]:
     record = all_records().get(listing_id, {})
     url = record.get("url") or (url_match.group(0) if url_match else "")
     description = ""
-    if url:
+    if url and with_description:
         try:
             description = fetch_listing_details(url).description
         except Exception:
@@ -511,6 +515,79 @@ def _save_feedback(reply_config: dict, chat_id: str, text: str, reply: Optional[
     except Exception:
         log.exception("Failed to save feedback")
         send_telegram_message(reply_config, "⚠️ Vorschlag konnte nicht gespeichert werden.")
+
+
+# Notification lines worth keeping in FlipTrack's notes (defect, battery, seller …).
+_NOTE_LINE_RE = re.compile(r"^(?:⭐|🔧|🔋|💶|🔄|📍|👤|⚠️)")
+_PRICE_LINE_RE = re.compile(r"^(\d+) EUR\b", re.MULTILINE)
+
+
+# Downloads the largest version of the photo a reply refers to, or None.
+def _telegram_photo(token: str, reply: dict) -> Optional[bytes]:
+    sizes = reply.get("photo") or []
+    if not sizes:
+        return None
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{token}/getFile",
+                         params={"file_id": sizes[-1]["file_id"]}, timeout=20)
+        path = r.json()["result"]["file_path"]
+        image = requests.get(f"https://api.telegram.org/file/bot{token}/{path}", timeout=30)
+        image.raise_for_status()
+        return image.content
+    except Exception as exc:
+        logging.getLogger("server").warning(f"Could not download Telegram photo: {type(exc).__name__}")
+        return None
+
+
+# Saves the listing a "fliptrack [preis] [zustand]" reply refers to as a FlipTrack
+# item and confirms it in the chat. Runs in its own thread (several HTTP calls).
+def _save_to_fliptrack(token: str, reply_config: dict, text: str, reply: dict) -> None:
+    log = logging.getLogger("server")
+    try:
+        listing = _replied_listing(reply, with_description=False)
+        if not listing or not listing.get("listing_id"):
+            send_telegram_message(reply_config, "Antworte mit „fliptrack“ direkt auf eine Anzeigen-Meldung.")
+            return
+        price, condition = fliptrack.parse_args(text[len("fliptrack"):])
+        if price is None:
+            price = listing.get("price")
+        if price is None:
+            m = _PRICE_LINE_RE.search(listing.get("message", ""))
+            price = float(m.group(1)) if m else None
+        if price is None:
+            send_telegram_message(reply_config, "Kein Preis gefunden — schreib z. B. „fliptrack 140“.")
+            return
+        condition = condition or fliptrack.DEFAULT_CONDITION
+
+        message_lines = listing.get("message", "").splitlines()
+        notes = "\n".join([listing.get("title", "")] + [l for l in message_lines if _NOTE_LINE_RE.match(l)])
+        listing["notes"] = notes.strip()
+        with _lock:
+            cfg = dict(_config.get("fliptrack") or {})
+        status, item = fliptrack.save_item(cfg, listing, float(price), condition, _telegram_photo(token, reply))
+
+        def euro(value) -> str:
+            return f"{float(value):.2f}".rstrip("0").rstrip(".").replace(".", ",")
+
+        price_str = euro(price)
+        if status == "exists":
+            send_telegram_message(reply_config, f"ℹ️ Schon in FlipTrack: {item.get('model')} für {euro(item.get('purchase_price') or 0)} €")
+            return
+        storage = (item.get("attributes") or {}).get("speicher")
+        name = f"{item['model']} · {storage}" if storage else item["model"]
+        photo = "mit Foto" if item.get("photos") else "ohne Foto"
+        log.info(f"Saved listing {listing['listing_id']} to FlipTrack: {name}, {price_str} EUR, condition {condition}")
+        send_telegram_message(
+            reply_config,
+            f"✅ In FlipTrack gespeichert: {name}, {price_str} €, Zustand {condition} "
+            f"({fliptrack.CONDITION_LABELS[condition]}), {photo}",
+        )
+    except fliptrack.FlipTrackError as exc:
+        log.warning(f"FlipTrack save failed: {exc}")
+        send_telegram_message(reply_config, f"⚠️ FlipTrack: {exc}")
+    except Exception:
+        log.exception("FlipTrack save failed")
+        send_telegram_message(reply_config, "⚠️ Konnte nicht in FlipTrack speichern (Details im Log).")
 
 
 def _allowed_chat_ids(tg_config: dict) -> set[str]:
@@ -645,7 +722,10 @@ def _handle_update(token: str, update: dict, allowed: set[str]) -> None:
     # A reply to a message is always a suggestion, even if it reads like a command
     reply = message.get("reply_to_message")
     if reply:
-        threading.Thread(target=_save_feedback, args=(reply_config, chat_id, raw_text, reply), daemon=True).start()
+        if text.startswith("fliptrack"):
+            threading.Thread(target=_save_to_fliptrack, args=(token, reply_config, text, reply), daemon=True).start()
+        else:
+            threading.Thread(target=_save_feedback, args=(reply_config, chat_id, raw_text, reply), daemon=True).start()
         return
 
     if text in ("stop", "pause", "aus", "halt"):
