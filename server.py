@@ -16,6 +16,7 @@ from flask import Flask, jsonify, render_template, request
 
 from bot.main import (
     CONFIG_FILE,
+    CREDENTIALS_FILE,
     load_config,
     load_seen_listings,
     run_all_searches,
@@ -562,8 +563,11 @@ def _save_to_fliptrack(token: str, reply_config: dict, text: str, reply: dict) -
         message_lines = listing.get("message", "").splitlines()
         notes = "\n".join([listing.get("title", "")] + [l for l in message_lines if _NOTE_LINE_RE.match(l)])
         listing["notes"] = notes.strip()
-        with _lock:
-            cfg = dict(_config.get("fliptrack") or {})
+        # Read fresh each time, so edits to credentials.json work without a restart
+        try:
+            cfg = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8")).get("fliptrack") or {}
+        except (OSError, ValueError) as exc:
+            raise fliptrack.FlipTrackError(f"credentials.json nicht lesbar: {exc}")
         status, item = fliptrack.save_item(cfg, listing, float(price), condition, _telegram_photo(token, reply))
 
         def euro(value) -> str:
