@@ -31,7 +31,10 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
-    "Accept-Encoding": "gzip, deflate, br",
+    # No "br": requests can't decode Brotli without the brotli package, and since
+    # 01.12.2026 Kleinanzeigen answers with Brotli whenever it's offered — the
+    # undecodable page then looked like a search with 0 results.
+    "Accept-Encoding": "gzip, deflate",
     "DNT": "1",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
