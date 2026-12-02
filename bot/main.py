@@ -18,7 +18,7 @@ import requests
 import schedule
 
 from bot.location import distance_km, postcode_of
-from bot.notifier import notify_new_listing, send_startup_message, validate_telegram_config
+from bot.notifier import notify_new_listing, send_startup_message, send_telegram_message, validate_telegram_config
 from bot.scraper import (
     Listing,
     fetch_listing_details,
@@ -255,6 +255,7 @@ def save_seen_listings(path: str, seen: set[str]) -> None:
 # ---------------------------------------------------------------------------
 
 # Runs one search cycle for a single search config entry.
+# Returns how many listings the search pages showed (0 when nothing was found).
 def check_search(
     search_config: dict,
     seen: set[str],
@@ -270,12 +271,12 @@ def check_search(
     new_seller_max_age_days: int = 5,
     pickup_keywords: Optional[list[str]] = None,
     pickup_area: Optional[dict] = None,
-) -> None:
+) -> int:
     name = search_config.get("name", search_config.get("query", "?"))
     query = search_config.get("query", "")
 
     if not query:
-        return
+        return 0
 
     min_price = search_config.get("min_price")
     max_price = search_config.get("max_price")
@@ -293,7 +294,7 @@ def check_search(
     listings = []
     for page in range(3):
         if stop_event.is_set():
-            return
+            return len(listings)
         if page > 0:
             time.sleep(1)
         page_listings = fetch_listings(query, page, min_price, max_price, category_id, category_filter)
@@ -458,10 +459,43 @@ def check_search(
     logger.info(
         f"Search '{name}' done. {checked_count} listings checked, {new_count} notifications sent."
     )
+    return len(listings)
 
 
 # Defect keywords that only say "broken" — for a recovery-mode phone they add nothing.
 _GENERIC_DEFECT_WORDS = {"defekt", "kaputt", "beschädig", "schaden", "schäden"}
+
+# Silent-failure alarm: when (almost) every search finds 0 listings this many cycles
+# in a row, Kleinanzeigen probably changed its pages or blocks the bot (as on
+# 01.12.2026, when undecodable Brotli pages looked like empty searches for a day).
+# Normally next to no search is empty (≤ 47 % in the worst cycle of a normal day);
+# during that outage 90-100 % were, with a few searches still getting results.
+EMPTY_CYCLES_ALERT = 3
+EMPTY_SHARE = 0.8
+_empty_cycles = 0
+_empty_alert_sent = False
+
+
+# Counts cycles in which at least EMPTY_SHARE of the searches found nothing, warns on
+# Telegram once the streak reaches EMPTY_CYCLES_ALERT and sends an all-clear when
+# searches find listings again after a warning.
+def _track_empty_cycles(tg_config: dict, empty_searches: int, search_count: int) -> None:
+    global _empty_cycles, _empty_alert_sent
+    if empty_searches < EMPTY_SHARE * search_count:
+        if _empty_alert_sent:
+            send_telegram_message(tg_config, "✅ Bot findet wieder Anzeigen.")
+            logger.info("Searches find listings again after empty cycles")
+        _empty_cycles, _empty_alert_sent = 0, False
+        return
+    _empty_cycles += 1
+    logger.warning(f"{empty_searches}/{search_count} searches found no listing ({_empty_cycles} cycle(s) in a row)")
+    if _empty_cycles >= EMPTY_CYCLES_ALERT and not _empty_alert_sent:
+        _empty_alert_sent = send_telegram_message(
+            tg_config,
+            f"⚠️ Bot findet kaum noch Anzeigen: {_empty_cycles} Durchläufe in Folge waren "
+            f"{empty_searches} von {search_count} Suchen leer. Vermutlich hat Kleinanzeigen etwas "
+            f"geändert oder blockiert den Pi. Ich melde mich, sobald wieder Anzeigen kommen.",
+        )
 
 
 # Runs all enabled searches from config in parallel using a thread pool.
@@ -484,9 +518,9 @@ def run_all_searches(config: dict, seen: set[str], stop_event=None) -> None:
 
     active_searches = [s for s in config.get("searches", []) if s.get("enabled", True)]
 
-    def _run(search):
+    def _run(search) -> int:
         try:
-            check_search(
+            return check_search(
                 search, seen, tg_config, seen_file, global_blocked, stop_event, groq_api_key, pricer_api_url,
                 ai_score_skip_threshold, defect_keywords, defect_discount_percent, new_seller_max_age_days,
                 pickup_keywords, pickup_area,
@@ -496,13 +530,22 @@ def run_all_searches(config: dict, seen: set[str], stop_event=None) -> None:
                 f"Unexpected error in search '{search.get('name')}': {e}\n"
                 + traceback.format_exc()
             )
+            return 0
 
+    empty_searches = 0
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="search") as executor:
         futures = {executor.submit(_run, s): s.get("name", "?") for s in active_searches}
         for future in as_completed(futures):
             name = futures[future]
             if future.exception():
                 logger.error(f"Thread for '{name}' raised: {future.exception()}")
+                empty_searches += 1
+            elif not future.result():
+                empty_searches += 1
+
+    # A cycle cut short by a stop says nothing about whether searches work
+    if active_searches and not stop_event.is_set():
+        _track_empty_cycles(tg_config, empty_searches, len(active_searches))
 
 
 # ---------------------------------------------------------------------------
