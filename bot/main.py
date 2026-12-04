@@ -17,7 +17,7 @@ from typing import Optional
 import requests
 import schedule
 
-from bot.location import distance_km, postcode_of, within_pickup_area
+from bot.location import distance_km, postcode_of
 from bot.notifier import notify_new_listing, send_startup_message, send_telegram_message, validate_telegram_config
 from bot.scraper import (
     Listing,
@@ -383,10 +383,7 @@ def check_search(
 
         # Payment red flags (PayPal Freunde, nur Überweisung) — no buyer protection,
         # skip outright regardless of whether a Groq key is configured.
-        flag = payment_red_flag(
-            f"{listing.title} {listing.description or ''}",
-            cash_ok=within_pickup_area(listing.location, pickup_area),
-        )
+        flag = payment_red_flag(f"{listing.title} {listing.description or ''}")
         if flag:
             logger.info(f"Skipped listing {listing.listing_id}: {flag}")
             continue
