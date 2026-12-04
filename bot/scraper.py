@@ -713,11 +713,18 @@ def find_battery_capacity(listing: Listing) -> Optional[int]:
     return min(hits)[1] if hits else None
 
 
+# Sellers split and misspell "Selbstabholung" — "selbst Abholung", "selber abholen",
+# "Selbstabhohler" — so text and keywords both get the same spelling before matching.
+def _pickup_spelling(text: str) -> str:
+    text = re.sub(r'\bselb(?:st|er)[\s-]*ab', 'selbstab', text)
+    return text.replace('abhohl', 'abhol')
+
+
 # True if title or description says the listing is pickup only
 # ("nur Abholung", "nur Selbstabholer", "kein Versand" …), unless negated.
 def mentions_pickup_only(listing: Listing, pickup_keywords: Optional[list[str]]) -> bool:
-    text = _normalize_text(f"{listing.title} {listing.description}")
-    return any(_blocked_keyword_unnegated(kw, text) for kw in pickup_keywords or [])
+    text = _pickup_spelling(_normalize_text(f"{listing.title} {listing.description}"))
+    return any(_blocked_keyword_unnegated(_pickup_spelling(kw.lower()), text) for kw in pickup_keywords or [])
 
 
 # Recovery or DFU mode ("hängt im Recovery-Modus", "Wiederherstellungsmodus",

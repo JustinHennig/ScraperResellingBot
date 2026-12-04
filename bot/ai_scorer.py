@@ -106,8 +106,19 @@ _PAYPAL_FRIENDS_RE = re.compile(
     r'paypal[^.]{0,25}(?:freunde|f\s*&\s*f\b|f\+f\b)|(?:freunde|f\s*&\s*f\b)[^.]{0,25}paypal',
     re.IGNORECASE,
 )
+_TRANSFER = r'(?:per\s+|über\s+|via\s+|mit\s+|gegen\s+)?(?:vorab[- ]?)?(?:bank[- ]?)?überweisung'
 _BANK_TRANSFER_ONLY_RE = re.compile(
-    r'nur\s+(?:bar\s+oder\s+)?(?:per\s+)?(?:vorab[- ]?)?überweisung|ausschließlich\s+(?:per\s+)?überweisung',
+    rf'nur\s+(?:bar\s+oder\s+)?{_TRANSFER}|ausschließlich\s+{_TRANSFER}',
+    re.IGNORECASE,
+)
+# "Bezahlung bar oder per Überweisung" — once shipped, that's transfer only.
+_CASH_OR_TRANSFER_RE = re.compile(
+    rf'\bbar\s+(?:oder|bzw\.?|/)\s*{_TRANSFER}|überweisung\s+(?:oder|bzw\.?|/)\s*(?:in\s+)?bar\b',
+    re.IGNORECASE,
+)
+# A payment option with buyer protection, mentioned without "kein"/"ohne" before it.
+_PROTECTED_PAYMENT_RE = re.compile(
+    r'(?<!kein )(?<!keine )(?<!ohne )(?:paypal|sicher(?:es|em)?\s+bezahlen|direkt\s*kaufen)',
     re.IGNORECASE,
 )
 
@@ -116,11 +127,14 @@ _BANK_TRANSFER_ONLY_RE = re.compile(
 # independently of the Groq API so it always applies, even without a key
 # configured or if the AI call fails. A hit means the listing should be
 # skipped outright, not just flagged (no buyer protection == not worth the risk).
-def payment_red_flag(text: str) -> str:
+# cash_ok: the listing is within pickup reach, so "bar oder Überweisung" is fine.
+def payment_red_flag(text: str, cash_ok: bool = False) -> str:
     if _PAYPAL_FRIENDS_RE.search(text):
         return "Nur PayPal Freunde gewünscht — kein Käuferschutz"
     if _BANK_TRANSFER_ONLY_RE.search(text):
         return "Nur Überweisung gewünscht — kein Käuferschutz"
+    if not cash_ok and _CASH_OR_TRANSFER_RE.search(text) and not _PROTECTED_PAYMENT_RE.search(text):
+        return "Nur bar oder Überweisung — bei Versand kein Käuferschutz"
     return ""
 
 
